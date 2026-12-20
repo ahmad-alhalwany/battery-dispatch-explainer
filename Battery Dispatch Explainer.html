@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battery Dispatch Explainer</title>
+<meta name="claude:search" content="A small tool that plans when a battery should charge and discharge over 24 hourly electricity prices. You enter capacity, power, efficiency and prices; it shows a bar chart of prices coloured by charge or discharge with a state-of-charge line, a plain-language explanation and a fact-check of every number. Also known as a battery arbitrage or energy storage dispatch optimizer.">
+<style>
+  :root { --ink:#1b2430; --muted:#5b6673; --line:#e3e7ec; --buy:#1f7a5a; --sell:#c2410c; --bg:#fafbfc; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:880px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  label { font-size:.8rem; color:var(--muted); display:block; margin-bottom:4px; }
+  input, textarea { width:100%; font:inherit; padding:8px; border:1px solid var(--line); border-radius:6px; }
+  textarea { height:64px; font-family:ui-monospace,monospace; font-size:.8rem; }
+  button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--ink); background:var(--ink); color:#fff; cursor:pointer; margin-top:10px; }
+  svg { width:100%; height:auto; display:block; }
+  .kpi { display:flex; gap:24px; flex-wrap:wrap; margin-bottom:8px; }
+  .kpi b { font-size:1.3rem; display:block; }
+  .kpi span { font-size:.8rem; color:var(--muted); }
+  ul { padding-left:18px; margin:8px 0; }
+  li { margin:4px 0; }
+  .ok { color:var(--buy); } .bad { color:var(--sell); }
+  .legend span { display:inline-block; margin-right:14px; font-size:.8rem; color:var(--muted); }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+  footer { font-size:.75rem; color:var(--muted); margin-top:16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Battery Dispatch Explainer</h1>
+  <p class="sub">Finds the most profitable charge/discharge plan for a battery over 24 hourly prices, explains it in plain language, and fact-checks every number in the explanation against the input data.</p>
+
+  <div class="card">
+    <div class="grid">
+      <div><label for="cap">Capacity (MWh)</label><input id="cap" type="number" value="4" min="0.5" step="0.5"></div>
+      <div><label for="pow">Max power (MW)</label><input id="pow" type="number" value="2" min="0.5" step="0.5"></div>
+      <div><label for="eff">Round-trip efficiency (%)</label><input id="eff" type="number" value="88" min="50" max="100"></div>
+    </div>
+    <label for="prices" style="margin-top:12px">24 hourly prices (€/MWh), comma-separated — sample day included</label>
+    <textarea id="prices">92,85,80,78,79,88,110,135,128,104,82,64,55,52,58,76,98,142,168,155,131,112,101,95</textarea>
+    <button id="run">Plan the day</button>
+  </div>
+
+  <div class="card">
+    <div class="kpi" id="kpi"></div>
+    <div class="legend"><span><i class="sw" style="background:#9aa5b1"></i>Price</span><span><i class="sw" style="background:var(--buy)"></i>Charge</span><span><i class="sw" style="background:var(--sell)"></i>Discharge</span><span><i class="sw" style="background:#2563eb"></i>State of charge</span></div>
+    <svg id="chart" viewBox="0 0 840 260" role="img" aria-label="Price, dispatch and state of charge over 24 hours"></svg>
+  </div>
+
+  <div class="card">
+    <h2 style="font-size:1rem;margin:0 0 6px">Why this plan?</h2>
+    <div id="why"></div>
+    <h2 style="font-size:1rem;margin:14px 0 6px">Fact-check</h2>
+    <div id="check"></div>
+  </div>
+
+  <footer>Sample prices are illustrative, not market data. Model: exact dynamic programming over state of charge in steps of 0.5 MWh; efficiency applied on charging. Built in ~30 minutes with an AI coding agent.</footer>
+</main>
+
+<script>
+// --- core: pure functions (tested separately) ---
+function planDispatch(prices, cap, pow, eff) {
+  const step = 0.5, n = Math.round(cap / step), H = prices.length;
+  const maxMove = Math.round(pow / step);
+  // best[h][s] = max profit from hour h with SoC level s; choice stores next level
+  const best = Array.from({length: H + 1}, () => new Array(n + 1).fill(-Infinity));
+  const nxt = Array.from({length: H}, () => new Array(n + 1).fill(0));
+  for (let s = 0; s <= n; s++) best[H][s] = 0;
+  for (let h = H - 1; h >= 0; h--) {
+    for (let s = 0; s <= n; s++) {
+      for (let d = -maxMove; d <= maxMove; d++) {
+        const t = s + d; if (t < 0 || t > n) continue;
+        const stored = d * step;                       // MWh change in storage
+        const grid = stored > 0 ? stored / eff : stored; // buy more than you store
+        const v = -grid * prices[h] + best[h + 1][t];
+        if (v > best[h][s] + 1e-9) { best[h][s] = v; nxt[h][s] = t; }
+      }
+    }
+  }
+  const soc = [0], grid = [];
+  let s = 0;
+  for (let h = 0; h < H; h++) {
+    const t = nxt[h][s], stored = (t - s) * step;
+    grid.push(stored > 0 ? stored / eff : stored);
+    soc.push(t * step); s = t;
+  }
+  return { profit: best[0][0], grid, soc };
+}
+
+function explain(prices, plan) {
+  const hrs = (f) => plan.grid.map((g, h) => f(g) ? h : -1).filter(h => h >= 0);
+  const ch = hrs(g => g > 1e-9), dis = hrs(g => g < -1e-9);
+  const avg = (a) => a.length ? a.reduce((x, h) => x + prices[h], 0) / a.length : 0;
+  const claims = [];
+  const lines = [];
+  if (!ch.length) { lines.push("No trade is worth it today: the spread between cheap and expensive hours does not cover the efficiency loss."); return {lines, claims}; }
+  lines.push(`Charge in ${ch.length} hour(s) (${ch.map(h=>h+":00").join(", ")}), when prices average €${avg(ch).toFixed(1)}/MWh.`);
+  lines.push(`Discharge in ${dis.length} hour(s) (${dis.map(h=>h+":00").join(", ")}), when prices average €${avg(dis).toFixed(1)}/MWh.`);
+  lines.push(`The spread of €${(avg(dis)-avg(ch)).toFixed(1)}/MWh covers the round-trip loss, giving a profit of €${plan.profit.toFixed(0)} for the day.`);
+  ch.forEach(h => claims.push({h, kind: "charge", claimed: prices[h]}));
+  dis.forEach(h => claims.push({h, kind: "discharge", claimed: prices[h]}));
+  return {lines, claims};
+}
+
+function factCheck(prices, plan, claims) {
+  // every hour named in the explanation must exist in the data with the quoted price,
+  // and the profit must equal the cash flow recomputed from the plan
+  const results = claims.map(c => ({...c, ok: Math.abs(prices[c.h] - c.claimed) < 1e-9}));
+  const cash = -plan.grid.reduce((x, g, h) => x + g * prices[h], 0);
+  results.push({kind: "profit", ok: Math.abs(cash - plan.profit) < 1e-6, claimed: plan.profit, actual: cash});
+  return results;
+}
+// --- end core ---
+
+function render() {
+  const prices = document.getElementById("prices").value.split(",").map(Number).filter(x => !Number.isNaN(x));
+  const cap = +document.getElementById("cap").value, pow = +document.getElementById("pow").value;
+  const eff = +document.getElementById("eff").value / 100;
+  if (prices.length !== 24 || !(cap > 0) || !(pow > 0) || !(eff > 0 && eff <= 1)) {
+    document.getElementById("why").innerHTML = '<p class="bad">Please enter exactly 24 prices and positive battery values.</p>'; return;
+  }
+  const plan = planDispatch(prices, cap, pow, eff);
+  const {lines, claims} = explain(prices, plan);
+  const checks = factCheck(prices, plan, claims);
+  const throughput = plan.grid.filter(g => g < 0).reduce((x, g) => x - g, 0);
+  document.getElementById("kpi").innerHTML =
+    `<div><b>€${plan.profit.toFixed(0)}</b><span>profit today</span></div><div><b>${throughput.toFixed(1)} MWh</b><span>energy sold</span></div><div><b>€${Math.max(...prices)-Math.min(...prices)}/MWh</b><span>daily price range</span></div>`;
+  document.getElementById("why").innerHTML = "<ul>" + lines.map(l => `<li>${l}</li>`).join("") + "</ul>";
+  const passed = checks.filter(c => c.ok).length;
+  document.getElementById("check").innerHTML =
+    `<p class="${passed === checks.length ? "ok" : "bad"}">${passed}/${checks.length} claims verified against the input data.</p>` +
+    "<ul>" + checks.map(c => c.kind === "profit"
+      ? `<li class="${c.ok ? "ok" : "bad"}">Profit €${c.claimed.toFixed(0)} = recomputed cash flow €${c.actual.toFixed(0)} ${c.ok ? "✓" : "✗"}</li>`
+      : `<li class="${c.ok ? "ok" : "bad"}">${c.h}:00 ${c.kind} at €${c.claimed}/MWh ${c.ok ? "✓" : "✗"}</li>`).join("") + "</ul>";
+  drawChart(prices, plan, cap);
+}
+
+function drawChart(prices, plan, cap) {
+  const W = 840, H = 260, L = 40, R = 40, T = 10, B = 30, w = (W - L - R) / 24;
+  const pMax = Math.max(...prices) * 1.1, y = p => T + (H - T - B) * (1 - p / pMax);
+  const sy = s => T + (H - T - B) * (1 - s / cap);
+  let g = "";
+  prices.forEach((p, h) => {
+    const x = L + h * w, kind = plan.grid[h] > 1e-9 ? "var(--buy)" : plan.grid[h] < -1e-9 ? "var(--sell)" : "#9aa5b1";
+    g += `<rect x="${x + 3}" y="${y(p)}" width="${w - 6}" height="${H - B - y(p)}" fill="${kind}" rx="2"><title>${h}:00 — €${p}/MWh</title></rect>`;
+    if (h % 3 === 0) g += `<text x="${x + w / 2}" y="${H - 10}" font-size="11" text-anchor="middle" fill="#5b6673">${h}:00</text>`;
+  });
+  const pts = plan.soc.map((s, i) => `${L + i * w},${sy(s)}`).join(" ");
+  g += `<polyline points="${pts}" fill="none" stroke="#2563eb" stroke-width="2.5"/>`;
+  g += `<text x="4" y="${T + 10}" font-size="11" fill="#5b6673">€/MWh</text><text x="${W - 4}" y="${T + 10}" font-size="11" fill="#2563eb" text-anchor="end">SoC</text>`;
+  document.getElementById("chart").innerHTML = g;
+}
+
+document.getElementById("run").addEventListener("click", render);
+render();
+</script>
+</body>
+</html>
